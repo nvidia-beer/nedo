@@ -69,6 +69,7 @@ class SolverConfig:
     grid_row_reserve: tuple[int, int] | None = None
     graph_pair_reserve: tuple[int, int] | None = None
     collision_backend: str = "grid"
+    train_query_graph: bool = False
 
     def __post_init__(self):
         if self.collision_backend not in ("grid", "counting", "fcd", "hybrid"):
