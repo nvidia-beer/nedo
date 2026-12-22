@@ -356,7 +356,8 @@ def main():
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--weights", type=Path, required=True, help="Model weights checkpoint")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--collision-backend", choices=("grid", "counting"), help="Override solver.collision_backend")
+    parser.add_argument("--collision-backend", choices=("grid", "counting", "fcd", "hybrid"),
+                        help="Override solver.collision_backend")
     parser.add_argument("--deformable-body", action=argparse.BooleanOptionalAction, default=None,
                         help="Enable or disable DeformableBody co-simulation (defaults to scene YAML)")
     parser.add_argument("--body-target-stiffness", type=float, default=100.0)

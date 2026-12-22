@@ -89,8 +89,6 @@ def _boxes_separated_or_static(b0: wp.vec4i, b1: wp.vec4i) -> wp.int32: ...
     if (isfinite(w_rel) && w_rel < d_bound) d_bound = w_rel;
     float s_max = sqrtf(s2);
     float eps = fmaxf(1.0e-6f, 4.0f * 1.1920929e-7f * sc);
-    // Exact conservative cutoff: gap >= d_ref - min(2*D_max, W_rel);
-    // if gap > 2*S_max + 20*eps (+ slack), plane_truncation_t == 1.0 identically for all 4 vertices.
     float cutoff = (d_bound + 2.0f * s_max) * 1.001f + 68.0f * eps + 1.0e-5f * sc;
     static const float fracs[16] = {
         0.0f, 0.10f, 0.15f, 0.20f, 0.25f, 0.30f, 0.36f, 0.42f,
@@ -134,6 +132,7 @@ def _dat_bucket_limit(stats: wp.array[wp.int32], bucket_ends: wp.array[wp.int32]
         lx = hx = rx; ly = hy = ry; lz = hz = rz;
         sc = fmaxf(1.0f, fmaxf(fabsf(p[0]), fmaxf(fabsf(p[1]), fabsf(p[2]))));
         float motion = sqrtf(s2);
+        pos_motion.data[i] = wp::vec4(p[0], p[1], p[2], motion);
         float eps = fmaxf(1.0e-6f, 4.0f * 1.1920929e-7f * sc);
         float pad = (motion + 24.0f * eps) * (1.0f / 0.94f) + 1.0e-5f * sc;
 
@@ -188,8 +187,10 @@ def _dat_bucket_limit(stats: wp.array[wp.int32], bucket_ends: wp.array[wp.int32]
         wp::vec3 d = proposed.data[i] - p;
         displacement.data[i] = d;
         fractions.data[i] = 1.0f;
+        float m = wp::length(d);
+        pos_motion.data[i] = wp::vec4(p[0], p[1], p[2], m);
         union { float f; int32_t ii; } u;
-        u.f = wp::length(d);
+        u.f = m;
         vert_boxes.data[i] = wp::vec4i(0, 0, 0, u.ii);
         if (i == 0) {
             refresh.data[0] = 0;
@@ -202,17 +203,30 @@ def _dat_bucket_limit(stats: wp.array[wp.int32], bucket_ends: wp.array[wp.int32]
 def _init_projection_impl(
     i: wp.int32, n: wp.int32,
     reference: wp.array[wp.vec3], proposed: wp.array[wp.vec3], origin: wp.array[wp.vec3],
-    displacement: wp.array[wp.vec3], vert_boxes: wp.array[wp.vec4i],
+    displacement: wp.array[wp.vec3], pos_motion: wp.array[wp.vec4], vert_boxes: wp.array[wp.vec4i],
     fractions: wp.array[float], refresh: wp.array[wp.int32], stats: wp.array[wp.int32],
 ): ...
 
 
 @wp.func_native(r"""
 #if defined(__CUDA_ARCH__)
-    int total = ids_a.shape[0];
-    if (pair_counts.shape[0] > 0) total = pair_counts.data[is_ee ? 1 : 0];
     int s2_bits = stats.data[1];
     if (s2_bits == 0) return;
+    const bool is_ee = ((int)blockIdx.x >= vt_blocks);
+    const int local_block = is_ee ? ((int)blockIdx.x - vt_blocks) : (int)blockIdx.x;
+    const int num_blocks = is_ee ? ee_blocks : vt_blocks;
+    if (local_block >= num_blocks) return;
+    const int stride = num_blocks * 256;
+
+    const int* ids_a_ptr = is_ee ? edge_a.data : vertex_ids.data;
+    const int* ids_b_ptr = is_ee ? edge_b.data : face_ids.data;
+    const int4* ba_ptr = (const int4*)(is_ee ? edge_boxes.data : vert_boxes.data);
+    const int4* bb_ptr = (const int4*)(is_ee ? edge_boxes.data : face_boxes.data);
+    int* surv_ptr = is_ee ? surv_ee.data : surv_vt.data;
+    const int surv_cap = is_ee ? (int)surv_ee.shape[0] : (int)surv_vt.shape[0];
+
+    int total = is_ee ? (int)edge_a.shape[0] : (int)vertex_ids.shape[0];
+    if (pair_counts.shape[0] > 0) total = pair_counts.data[is_ee ? 1 : 0];
     int count = total;
     if (bucket_ends.shape[0] >= 32 && bucket_radius > 0.0f) {
         float d2 = __int_as_float(stats.data[0]);
@@ -243,17 +257,14 @@ def _init_projection_impl(
         }
     }
     const int lane = threadIdx.x & 31;
-    const int4* ba_ptr = (const int4*)boxes_a.data;
-    const int4* bb_ptr = (const int4*)boxes_b.data;
-    const int surv_cap = surv.shape[0];
     const int cnt_slot = is_ee ? 10 : 9;
     const int ovf_bit = is_ee ? 2 : 1;
-    for (int base = blockIdx.x * 256; base < count; base += stride) {
+    for (int base = local_block * 256; base < count; base += stride) {
         int pair = base + threadIdx.x;
         bool ok = false;
         if (pair < count) {
-            int ia = __ldg(ids_a.data + pair);
-            int ib = __ldg(ids_b.data + pair);
+            int ia = __ldg(ids_a_ptr + pair);
+            int ib = __ldg(ids_b_ptr + pair);
             int4 b0 = __ldg(ba_ptr + ia);
             int4 b1 = __ldg(bb_ptr + ib);
             if (((b0.w | b1.w) & 0x7FFFFFFF) != 0) {
@@ -279,21 +290,27 @@ def _init_projection_impl(
             slot_base = __shfl_sync(0xFFFFFFFFu, slot_base, 0);
             if (ok) {
                 int pos = slot_base + r;
-                if (pos < surv_cap) surv.data[pos] = pair;
+                if (pos < surv_cap) surv_ptr[pos] = pair;
                 else atomicOr(stats.data + 11, ovf_bit);
             }
         }
     }
 #else
-    if (gid == 0) stats.data[11] |= (is_ee ? 2 : 1);
+    if (gid == 0) {
+        if (vt_blocks > 0) stats.data[11] |= 1;
+        if (ee_blocks > 0) stats.data[11] |= 2;
+    }
 #endif
 """)
-def _pair_filter_impl(
-    gid: wp.int32, boxes_a: wp.array[wp.vec4i], boxes_b: wp.array[wp.vec4i],
-    ids_a: wp.array[wp.int32], ids_b: wp.array[wp.int32],
+def _pair_filter_both_impl(
+    gid: wp.int32,
+    vert_boxes: wp.array[wp.vec4i], face_boxes: wp.array[wp.vec4i], edge_boxes: wp.array[wp.vec4i],
+    vertex_ids: wp.array[wp.int32], face_ids: wp.array[wp.int32],
+    edge_a: wp.array[wp.int32], edge_b: wp.array[wp.int32],
     pair_counts: wp.array[wp.int32], stats: wp.array[wp.int32],
     bucket_ends: wp.array[wp.int32], bucket_radius: wp.float32,
-    is_ee: wp.int32, stride: wp.int32, surv: wp.array[wp.int32],
+    vt_blocks: wp.int32, ee_blocks: wp.int32,
+    surv_vt: wp.array[wp.int32], surv_ee: wp.array[wp.int32],
 ): ...
 
 
@@ -314,43 +331,58 @@ def _clip_vertex(vertex: int, pos: wp.vec3, delta: wp.vec3, normal: wp.vec3, pla
         wp.atomic_min(fractions, vertex, t)
 
 
-@wp.kernel(module="unique", module_options={"enable_backward": False})
+@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
 def _build_prim_bounds(
-    origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3],
+    pos_motion: wp.array[wp.vec4],
     faces: wp.array2d[wp.int32], edges: wp.array2d[wp.int32],
     face_boxes: wp.array[wp.vec4i], edge_boxes: wp.array[wp.vec4i],
+    nf: int, ne: int,
     stats: wp.array[wp.int32],
 ):
     if stats[1] == 0:
         return
-    idx = wp.tid()
-    if idx < face_boxes.shape[0]:
-        a, b, c = faces[idx, 0], faces[idx, 1], faces[idx, 2]
-        pa, pb, pc = origin[a], origin[b], origin[c]
+    tid = wp.tid()
+    if tid < nf:
+        a, b, c = faces[tid, 0], faces[tid, 1], faces[tid, 2]
+        qa, qb, qc = pos_motion[a], pos_motion[b], pos_motion[c]
+        pa = wp.vec3(qa[0], qa[1], qa[2])
+        pb = wp.vec3(qb[0], qb[1], qb[2])
+        pc = wp.vec3(qc[0], qc[1], qc[2])
         lo = wp.min(pa, wp.min(pb, pc))
         hi = wp.max(pa, wp.max(pb, pc))
-        motion = wp.sqrt(wp.max(wp.length_sq(displacement[a]),
-                                wp.max(wp.length_sq(displacement[b]), wp.length_sq(displacement[c]))))
+        motion = wp.max(qa[3], wp.max(qb[3], qc[3]))
         blo, bhi = _expand_box(lo, hi, motion)
-        face_boxes[idx] = _pack_aabb_fp16(blo, bhi, motion)
-    if idx < edge_boxes.shape[0]:
-        ea, eb = edges[idx, 0], edges[idx, 1]
-        epa, epb = origin[ea], origin[eb]
+        face_boxes[tid] = _pack_aabb_fp16(blo, bhi, motion)
+        return
+    eidx = tid - nf
+    if eidx < ne:
+        ea, eb = edges[eidx, 0], edges[eidx, 1]
+        qea, qeb = pos_motion[ea], pos_motion[eb]
+        epa = wp.vec3(qea[0], qea[1], qea[2])
+        epb = wp.vec3(qeb[0], qeb[1], qeb[2])
         lo = wp.min(epa, epb)
         hi = wp.max(epa, epb)
-        motion = wp.sqrt(wp.max(wp.length_sq(displacement[ea]), wp.length_sq(displacement[eb])))
+        motion = wp.max(qea[3], qeb[3])
         blo, bhi = _expand_box(lo, hi, motion)
-        edge_boxes[idx] = _pack_aabb_fp16(blo, bhi, motion)
+        edge_boxes[eidx] = _pack_aabb_fp16(blo, bhi, motion)
 
 
 @wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
-def _pair_filter(boxes_a: wp.array[wp.vec4i], boxes_b: wp.array[wp.vec4i],
-                 ids_a: wp.array[wp.int32], ids_b: wp.array[wp.int32],
-                 pair_counts: wp.array[int], stats: wp.array[wp.int32],
-                 bucket_ends: wp.array[wp.int32], bucket_radius: float,
-                 is_ee: int, stride: int, surv: wp.array[wp.int32]):
-    _pair_filter_impl(wp.tid(), boxes_a, boxes_b, ids_a, ids_b, pair_counts, stats,
-                      bucket_ends, bucket_radius, is_ee, stride, surv)
+def _pair_filter(
+    vert_boxes: wp.array[wp.vec4i], face_boxes: wp.array[wp.vec4i], edge_boxes: wp.array[wp.vec4i],
+    vertex_ids: wp.array[wp.int32], face_ids: wp.array[wp.int32],
+    edge_a: wp.array[wp.int32], edge_b: wp.array[wp.int32],
+    pair_counts: wp.array[int], stats: wp.array[wp.int32],
+    bucket_ends: wp.array[wp.int32], bucket_radius: float,
+    vt_blocks: int, ee_blocks: int,
+    surv_vt: wp.array[wp.int32], surv_ee: wp.array[wp.int32],
+):
+    _pair_filter_both_impl(
+        wp.tid(), vert_boxes, face_boxes, edge_boxes,
+        vertex_ids, face_ids, edge_a, edge_b,
+        pair_counts, stats, bucket_ends, bucket_radius,
+        vt_blocks, ee_blocks, surv_vt, surv_ee,
+    )
 
 
 @wp.func
@@ -389,59 +421,60 @@ def _clip_ee_pair(pair: int, origin: wp.array[wp.vec3], displacement: wp.array[w
 
 
 @wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
-def _vt_truncate(origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3],
-                 vert_boxes: wp.array[wp.vec4i], face_boxes: wp.array[wp.vec4i],
-                 faces: wp.array2d[wp.int32], vertex_ids: wp.array[wp.int32], face_ids: wp.array[wp.int32],
-                 pair_counts: wp.array[int], stats: wp.array[wp.int32],
-                 bucket_ends: wp.array[wp.int32], bucket_radius: float,
-                 surv: wp.array[wp.int32], stride: int, gamma: float, fractions: wp.array[float]):
+def _vt_truncate(
+    origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3],
+    vert_boxes: wp.array[wp.vec4i], face_boxes: wp.array[wp.vec4i], edge_boxes: wp.array[wp.vec4i],
+    faces: wp.array2d[wp.int32], edges: wp.array2d[wp.int32],
+    vertex_ids: wp.array[wp.int32], face_ids: wp.array[wp.int32],
+    edge_a: wp.array[wp.int32], edge_b: wp.array[wp.int32],
+    pair_counts: wp.array[int], stats: wp.array[wp.int32],
+    bucket_ends: wp.array[wp.int32], bucket_radius: float,
+    surv_vt: wp.array[wp.int32], surv_ee: wp.array[wp.int32],
+    vt_threads: int, ee_threads: int,
+    gamma: float, fractions: wp.array[float],
+):
     tid = wp.tid()
-    if (stats[11] & 1) == 0:
-        n_surv = stats[9]
-        if tid >= n_surv:
+    if tid < vt_threads:
+        if (stats[11] & 1) == 0:
+            n_surv = stats[9]
+            if tid >= n_surv:
+                return
+            for k in range(tid, n_surv, vt_threads):
+                _clip_vt_pair(int(surv_vt[k]), origin, displacement, faces, vertex_ids, face_ids, gamma, fractions)
             return
-        for k in range(tid, n_surv, stride):
-            _clip_vt_pair(int(surv[k]), origin, displacement, faces, vertex_ids, face_ids, gamma, fractions)
-        return
-    count = vertex_ids.shape[0]
-    if pair_counts.shape[0] > 0:
-        count = int(pair_counts[0])
-    count = _dat_bucket_limit(stats, bucket_ends, bucket_radius, 0, count)
-    if tid >= count:
-        return
-    for pair in range(tid, count, stride):
-        v = int(vertex_ids[pair])
-        f = int(face_ids[pair])
-        if _boxes_separated_or_static(vert_boxes[v], face_boxes[f]) == 0:
-            _clip_vt_pair(pair, origin, displacement, faces, vertex_ids, face_ids, gamma, fractions)
-
-
-@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
-def _ee_truncate(origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3],
-                 edge_boxes: wp.array[wp.vec4i],
-                 edges: wp.array2d[wp.int32], edge_a: wp.array[wp.int32], edge_b: wp.array[wp.int32],
-                 pair_counts: wp.array[int], stats: wp.array[wp.int32],
-                 bucket_ends: wp.array[wp.int32], bucket_radius: float,
-                 surv: wp.array[wp.int32], stride: int, gamma: float, fractions: wp.array[float]):
-    tid = wp.tid()
-    if (stats[11] & 2) == 0:
-        n_surv = stats[10]
-        if tid >= n_surv:
+        count = vertex_ids.shape[0]
+        if pair_counts.shape[0] > 0:
+            count = int(pair_counts[0])
+        count = _dat_bucket_limit(stats, bucket_ends, bucket_radius, 0, count)
+        if tid >= count:
             return
-        for k in range(tid, n_surv, stride):
-            _clip_ee_pair(int(surv[k]), origin, displacement, edges, edge_a, edge_b, gamma, fractions)
+        for pair in range(tid, count, vt_threads):
+            v = int(vertex_ids[pair])
+            f = int(face_ids[pair])
+            if _boxes_separated_or_static(vert_boxes[v], face_boxes[f]) == 0:
+                _clip_vt_pair(pair, origin, displacement, faces, vertex_ids, face_ids, gamma, fractions)
         return
-    count = edge_a.shape[0]
-    if pair_counts.shape[0] > 0:
-        count = int(pair_counts[1])
-    count = _dat_bucket_limit(stats, bucket_ends, bucket_radius, 1, count)
-    if tid >= count:
-        return
-    for pair in range(tid, count, stride):
-        ea = int(edge_a[pair])
-        eb = int(edge_b[pair])
-        if _boxes_separated_or_static(edge_boxes[ea], edge_boxes[eb]) == 0:
-            _clip_ee_pair(pair, origin, displacement, edges, edge_a, edge_b, gamma, fractions)
+
+    etid = tid - vt_threads
+    if etid < ee_threads:
+        if (stats[11] & 2) == 0:
+            n_surv = stats[10]
+            if etid >= n_surv:
+                return
+            for k in range(etid, n_surv, ee_threads):
+                _clip_ee_pair(int(surv_ee[k]), origin, displacement, edges, edge_a, edge_b, gamma, fractions)
+            return
+        count = edge_a.shape[0]
+        if pair_counts.shape[0] > 0:
+            count = int(pair_counts[1])
+        count = _dat_bucket_limit(stats, bucket_ends, bucket_radius, 1, count)
+        if etid >= count:
+            return
+        for pair in range(etid, count, ee_threads):
+            ea = int(edge_a[pair])
+            eb = int(edge_b[pair])
+            if _boxes_separated_or_static(edge_boxes[ea], edge_boxes[eb]) == 0:
+                _clip_ee_pair(pair, origin, displacement, edges, edge_a, edge_b, gamma, fractions)
 
 
 @wp.kernel(module="unique", module_options={"fuse_fp": False, "enable_backward": False})
@@ -475,7 +508,6 @@ def _apply_truncation(
     budget = float(1.0)
     if wp.length(offset + direction) > radius and a > 0.0:
         disc = wp.sqrt(wp.max(b * b - 4.0 * a * c, 0.0))
-        # Avoid cancellation for small outward steps.
         root = float(0.0)
         if b >= 0.0:
             root = -2.0 * c / wp.max(b + disc, 1.0e-30)
@@ -493,9 +525,11 @@ def _apply_truncation(
 
 @wp.kernel(grid_stride=False, module="unique", module_options={"fuse_fp": False, "enable_backward": False})
 def _init_projection(reference: wp.array[wp.vec3], proposed: wp.array[wp.vec3], origin: wp.array[wp.vec3],
-                     displacement: wp.array[wp.vec3], vert_boxes: wp.array[wp.vec4i],
+                     displacement: wp.array[wp.vec3], pos_motion: wp.array[wp.vec4], vert_boxes: wp.array[wp.vec4i],
                      fractions: wp.array[float], refresh: wp.array[wp.int32], stats: wp.array[wp.int32], n: int):
-    _init_projection_impl(wp.tid(), n, reference, proposed, origin, displacement, vert_boxes, fractions, refresh, stats)
+    _init_projection_impl(
+        wp.tid(), n, reference, proposed, origin, displacement, pos_motion, vert_boxes, fractions, refresh, stats,
+    )
 
 
 class DAT:
@@ -504,8 +538,10 @@ class DAT:
     def __init__(self, model, *, query_radius=0.02, gamma=0.85):
         wp.init()
         sm_count = wp.get_device(str(model.rest.device)).sm_count
-        self.launcher = KernelLauncher(max_blocks=sm_count * 12)
-        self._clip_max_threads = sm_count * 4 * 256
+        max_blocks = sm_count * 12 if sm_count > 0 else 4096
+        self._max_filter_blocks = max_blocks
+        self._clip_max_blocks = sm_count * 4 if sm_count > 0 else 2048
+        self.launcher = KernelLauncher(max_blocks=max_blocks)
         self.query_radius = query_radius
         self.gamma = gamma
         self._empty_counts = model.rest.new_empty(0, dtype=torch.int32)
@@ -518,11 +554,13 @@ class DAT:
         num_verts = len(model.rest)
         dev = model.rest.device
         self._displacement = model.rest.new_empty((num_verts, 3))
+        self._pos_motion = model.rest.new_empty((num_verts, 4))
         self._vert_boxes = torch.empty((num_verts, 4), dtype=torch.int32, device=dev)
         self._fractions = model.rest.new_empty(num_verts)
         self._face_boxes = torch.empty((len(self._faces_i32), 4), dtype=torch.int32, device=dev)
         self._edge_boxes = torch.empty((len(self._edges_i32), 4), dtype=torch.int32, device=dev)
         self._empty_boxes = torch.empty((0, 4), dtype=torch.int32, device=dev)
+        self._empty_ids = torch.empty(0, dtype=torch.int32, device=dev)
         self._stats = torch.tensor(
             [0, 0, 0, 0x7F800000, 0x7F800000, 0x7F800000, -0x7F800001, -0x7F800001, -0x7F800001, 0, 0, 0],
             dtype=torch.int32, device=dev,
@@ -530,11 +568,13 @@ class DAT:
         self._surv_vt = torch.empty(_SURV_CAP, dtype=torch.int32, device=dev)
         self._surv_ee = torch.empty(_SURV_CAP, dtype=torch.int32, device=dev)
         self._disp_wp = from_torch(self._displacement, dtype=wp.vec3)
+        self._pos_motion_wp = from_torch(self._pos_motion, dtype=wp.vec4)
         self._vert_boxes_wp = from_torch(self._vert_boxes, dtype=wp.vec4i)
         self._fractions_wp = from_torch(self._fractions)
         self._face_boxes_wp = from_torch(self._face_boxes, dtype=wp.vec4i)
         self._edge_boxes_wp = from_torch(self._edge_boxes, dtype=wp.vec4i)
         self._empty_boxes_wp = from_torch(self._empty_boxes, dtype=wp.vec4i)
+        self._empty_ids_wp = from_torch(self._empty_ids)
         self._stats_wp = from_torch(self._stats)
         self._surv_vt_wp = from_torch(self._surv_vt)
         self._surv_ee_wp = from_torch(self._surv_ee)
@@ -568,36 +608,38 @@ class DAT:
 
         with wp.ScopedStream(warp_stream(current.device), sync_enter=False, sync_exit=False):
             self.launcher.launch(_init_projection, init_dim, [
-                ref_arg, (proposed, wp.vec3), origin_arg, self._disp_wp,
+                ref_arg, (proposed, wp.vec3), origin_arg, self._disp_wp, self._pos_motion_wp,
                 self._vert_boxes_wp, self._fractions_wp, refresh, self._stats_wp, n_verts])
             if vt_n or ee_n:
                 nf = len(self._faces_i32) if vt_n else 0
                 ne = len(self._edges_i32) if ee_n else 0
                 fb_wp = self._face_boxes_wp if vt_n else self._empty_boxes_wp
                 eb_wp = self._edge_boxes_wp if ee_n else self._empty_boxes_wp
-                self.launcher.launch(_build_prim_bounds, max(nf, ne), inputs=[
-                    origin_arg, self._disp_wp, self._faces_wp, self._edges_wp, fb_wp, eb_wp, self._stats_wp])
-                max_threads = self.launcher.max_blocks * 256
-                if vt_n:
-                    flt_stride = min(((vt_n + 255) // 256) * 256, max_threads)
-                    self.launcher.launch(_pair_filter, flt_stride, inputs=[
-                        self._vert_boxes_wp, fb_wp, pairs.vertex_ids, pairs.face_ids,
-                        counts_arg, self._stats_wp, b_ends, b_rad, 0, flt_stride, self._surv_vt_wp])
-                    clip_stride = min(vt_n, self._clip_max_threads)
-                    self.launcher.launch(_vt_truncate, clip_stride, inputs=[
-                        origin_arg, self._disp_wp, self._vert_boxes_wp, fb_wp, self._faces_wp,
-                        pairs.vertex_ids, pairs.face_ids, counts_arg, self._stats_wp,
-                        b_ends, b_rad, self._surv_vt_wp, clip_stride, self.gamma, self._fractions_wp])
-                if ee_n:
-                    flt_stride = min(((ee_n + 255) // 256) * 256, max_threads)
-                    self.launcher.launch(_pair_filter, flt_stride, inputs=[
-                        eb_wp, eb_wp, pairs.edge_a, pairs.edge_b,
-                        counts_arg, self._stats_wp, b_ends, b_rad, 1, flt_stride, self._surv_ee_wp])
-                    clip_stride = min(ee_n, self._clip_max_threads)
-                    self.launcher.launch(_ee_truncate, clip_stride, inputs=[
-                        origin_arg, self._disp_wp, eb_wp, self._edges_wp,
-                        pairs.edge_a, pairs.edge_b, counts_arg, self._stats_wp,
-                        b_ends, b_rad, self._surv_ee_wp, clip_stride, self.gamma, self._fractions_wp])
+                self.launcher.launch(_build_prim_bounds, nf + ne, inputs=[
+                    self._pos_motion_wp, self._faces_wp, self._edges_wp, fb_wp, eb_wp, nf, ne, self._stats_wp])
+
+                vt_flt_blocks = min((vt_n + 255) // 256, self._max_filter_blocks) if vt_n else 0
+                ee_flt_blocks = min((ee_n + 255) // 256, self._max_filter_blocks) if ee_n else 0
+                v_ids = pairs.vertex_ids if vt_n else self._empty_ids_wp
+                f_ids = pairs.face_ids if vt_n else self._empty_ids_wp
+                ea_ids = pairs.edge_a if ee_n else self._empty_ids_wp
+                eb_ids = pairs.edge_b if ee_n else self._empty_ids_wp
+
+                self.launcher.launch(_pair_filter, (vt_flt_blocks + ee_flt_blocks) * 256, inputs=[
+                    self._vert_boxes_wp, fb_wp, eb_wp, v_ids, f_ids, ea_ids, eb_ids,
+                    counts_arg, self._stats_wp, b_ends, b_rad,
+                    vt_flt_blocks, ee_flt_blocks, self._surv_vt_wp, self._surv_ee_wp])
+
+                vt_clip_blocks = min((vt_n + 255) // 256, self._clip_max_blocks) if vt_n else 0
+                ee_clip_blocks = min((ee_n + 255) // 256, self._clip_max_blocks) if ee_n else 0
+                vt_clip_threads = vt_clip_blocks * 256
+                ee_clip_threads = ee_clip_blocks * 256
+                self.launcher.launch(_vt_truncate, vt_clip_threads + ee_clip_threads, inputs=[
+                    origin_arg, self._disp_wp, self._vert_boxes_wp, fb_wp, eb_wp,
+                    self._faces_wp, self._edges_wp, v_ids, f_ids, ea_ids, eb_ids,
+                    counts_arg, self._stats_wp, b_ends, b_rad,
+                    self._surv_vt_wp, self._surv_ee_wp, vt_clip_threads, ee_clip_threads,
+                    self.gamma, self._fractions_wp])
             self.launcher.launch(_apply_truncation, n_verts, [
                 ref_arg, origin_arg, self._disp_wp, self._fractions_wp,
                 self.radius, (positions, wp.vec3), self.radius * (1 - 1e-6),

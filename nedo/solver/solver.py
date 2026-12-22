@@ -4,7 +4,7 @@ import math
 import torch
 import warp as wp
 
-from ..collision import BodyContactQuery, DAT, Detector, SurfaceDetector
+from ..collision import BodyContactQuery, DAT, Detector, FcdBodyContactQuery, SurfaceDetector
 from ..config import SolverConfig
 from ..energy import Energy, StitchEnergy, TetEnergy, scalar_terms
 from ..nn.fused import FusedOptimizer
@@ -73,8 +73,18 @@ class Solver:
             self.detector = SurfaceDetector(model, self.config) if volumetric else Detector(model, self.config)
         if body_query is not None:
             self.body_query = body_query
+        elif len(body_faces):
+            if (
+                self.config.collision_backend in ("fcd", "hybrid")
+                and not network.training
+                and body_faces.is_cuda
+                and FcdBodyContactQuery.supports(body_faces)
+            ):
+                self.body_query = FcdBodyContactQuery(body_faces)
+            else:
+                self.body_query = BodyContactQuery(body_faces)
         else:
-            self.body_query = BodyContactQuery(body_faces) if len(body_faces) else None
+            self.body_query = None
         self._empty_pairs = ContactPairs(
             *(torch.empty(0, dtype=torch.int32, device=model.rest.device) for _ in range(4))
         )

@@ -16,6 +16,7 @@ import warp as wp
 
 from ..collision import GridQuery, pack
 from ..energy import StitchEnergy
+from ..nn.fused import FusedOptimizer
 from ..state import BodyContact, ContactPairs, ContactPlanes, ContactSnapshot, State
 from ..warp_utils import from_torch, stream_from_torch
 
@@ -115,6 +116,12 @@ def _remap_surface_ids(ids: wp.array[wp.int32], surface_ids: wp.array[wp.int32],
 
 
 @wp.kernel(enable_backward=False)
+def _apply_pins_graph(x_prop: wp.array[wp.vec3], pin_indices: wp.array[wp.int64], pin_targets: wp.array[wp.vec3]):
+    i = wp.tid()
+    x_prop[pin_indices[i]] = pin_targets[i]
+
+
+@wp.kernel(enable_backward=False)
 def _predictor_init(refresh: wp.array[int], remaining: wp.array[int],
                     status: wp.array[int], cond: wp.array[int]):
     remaining[0] = 7
@@ -138,6 +145,7 @@ class IterationGraph:
         self.cloth_stiffness = cloth_stiffness
         self.key = (body_stiffness, cloth_stiffness)
         self.network = solver.inference_network()
+        self._fused_net = isinstance(self.network, FusedOptimizer)
         self.resident = None
         self.last_status = [0] * _STATUS_SIZE
 
@@ -160,6 +168,15 @@ class IterationGraph:
             body_current=control.body_current.clone(),
             body_next=control.body_next.clone(),
             pin_targets=None if control.pin_targets is None else control.pin_targets.clone(),
+        )
+        self.proposal_buf = torch.empty_like(state.positions)
+        self.dat_positions_buf = torch.empty_like(state.positions)
+        self.dat_refresh_buf = torch.zeros(1, dtype=torch.int32, device=state.positions.device)
+        self.proposal_wp = from_torch(self.proposal_buf, dtype=wp.vec3)
+        self.positions_wp = from_torch(self.state.positions, dtype=wp.vec3)
+        self.pin_indices_wp = from_torch(solver.pin_indices) if solver.has_pins else None
+        self.pin_targets_wp = (
+            None if self.control.pin_targets is None else from_torch(self.control.pin_targets, dtype=wp.vec3)
         )
         self.body: ContactPlanes | None = None
         if state.body_contact is not None:
@@ -410,8 +427,12 @@ class IterationGraph:
         state = self.state
         solver = self.solver
         control = self.control
-        if solver.prescribe_pins and solver.has_pins:
-            state.positions[solver.pin_indices] = control.pin_targets
+        if solver.prescribe_pins and solver.has_pins and self.pin_targets_wp is not None:
+            wp.launch(
+                _apply_pins_graph,
+                len(solver.pin_indices),
+                inputs=[self.positions_wp, self.pin_indices_wp, self.pin_targets_wp],
+            )
         if solver.body_query is not None:
             cull_radius = max(0.05, solver.model.config.body_contact_radius + solver.config.query_radius)
             solver.body_query.query_into(
@@ -435,8 +456,8 @@ class IterationGraph:
         solver.predict(state, control, inertial_out=state.inertial, target_out=target)
         projection = solver.dat.project(
             self.snapshot, target, state.positions, pair_counts=self.pair_counts,
+            positions_out=state.candidate, refresh_out=self.dat_refresh_buf,
         )
-        state.candidate.copy_(projection.positions)
         wp.capture_if(wp.from_torch(projection.needs_refresh), self.refresh)
         if self.pred_target is not None:
             wp.launch(
@@ -456,6 +477,7 @@ class IterationGraph:
     def _predictor_step(self):
         projection = self.solver.dat.project(
             self.snapshot, self.pred_target, self.state.candidate, pair_counts=self.pair_counts,
+            positions_out=self.dat_positions_buf, refresh_out=self.dat_refresh_buf,
         )
         self.state.candidate.copy_(projection.positions)
         wp.capture_if(wp.from_torch(projection.needs_refresh), self.refresh)
@@ -486,17 +508,36 @@ class IterationGraph:
             cloth_stiffness=self.cloth_stiffness,
             reference=self.snapshot.reference,
         )
-        update, history = self.network(
-            gradient=gradient[None],
-            history=state.history,
-            pinned=solver.model.pinned,
-            graph=solver.graph,
-        )
-        proposal = solver.constrain(current + update[0], control)
+        if self._fused_net:
+            _, history = self.network(
+                gradient=gradient[None],
+                history=state.history,
+                pinned=solver.model.pinned,
+                graph=solver.graph,
+                current=current,
+                proposal_out=self.proposal_buf,
+                write_update=False,
+            )
+            if solver.has_pins and self.pin_targets_wp is not None:
+                wp.launch(
+                    _apply_pins_graph,
+                    len(solver.pin_indices),
+                    inputs=[self.proposal_wp, self.pin_indices_wp, self.pin_targets_wp],
+                )
+            proposal = self.proposal_buf
+        else:
+            update, history = self.network(
+                gradient=gradient[None],
+                history=state.history,
+                pinned=solver.model.pinned,
+                graph=solver.graph,
+            )
+            proposal = solver.constrain(current + update[0], control)
         refresh = self.no_refresh
         if solver.dat is not None:
             projection = solver.dat.project(
                 self.snapshot, proposal, current, pair_counts=self.pair_counts,
+                positions_out=self.dat_positions_buf, refresh_out=self.dat_refresh_buf,
             )
             proposal = projection.positions
             refresh = projection.needs_refresh
