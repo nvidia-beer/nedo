@@ -7,28 +7,39 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 
-def render(output, pulled, control, faces, grip, delta, noise, *, dt, pull, iterations):
-    fps, gain = 5, 25
+def render(output, pulled, control, faces, grip, targets, active, passive, *, dt, iterations):
+    """One fixed orthographic camera for the entire run, with no motion gain."""
+    stride = 4 if len(pulled) > 60 else 1
+    fps = round(1 / (dt * stride)) if stride == 4 else 5
     n = pulled.shape[1] // 2
     b_faces = faces[faces[:, 0] >= n] - n
-    reference = control[:, n:]
-    # Amplify only the between-run difference, never the control's own drift.
-    overlay = reference + gain * (pulled[:, n:] - reference)
-    eye = np.array([-0.38, 0.36, 1.0])
+    eye = np.array([-0.25, 0.91, 0.38])
     eye /= np.linalg.norm(eye)
-    right = np.cross([0, 1, 0], eye)
+    right = np.cross([0, 0, -1], eye)
     right /= np.linalg.norm(right)
     camera = np.stack([right, np.cross(right, eye), eye], axis=1)
+    bounds = np.vstack((pulled.reshape(-1, 3), control[:, n:].reshape(-1, 3), targets)) @ camera
+    scale = min(1740 / np.ptp(bounds[:, 0]), 650 / np.ptp(bounds[:, 1]))
+    offset = [960, 520, 0] - (bounds.max(0) + bounds.min(0)) * (scale / 2)
+
+    def scene(x):
+        return x @ camera * scale + offset
+
     background, white, grey, rule = "#0b1422", "#f5f8ff", "#b2c2d8", "#33445e"
     amber, mint = "#ffb65a", "#55e6ce"
-    peak = max(float(delta.max()), float(noise.max()), 1e-6)
+    backdrop = Image.new("RGB", (3840, 2160), background)
+    grid = ImageDraw.Draw(backdrop)
+    for x in np.arange(960 % (scale / 40), 1920, scale / 40):
+        grid.line((2 * x, 330, 2 * x, 1750), fill="#17263b", width=2)
+    for y in np.arange(165, 876, scale / 40):
+        grid.line((0, 2 * y, 3840, 2 * y), fill="#17263b", width=2)
 
     @cache
     def font(size, bold):
         return ImageFont.truetype("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf", size * 2)
 
     def frame(i):
-        image = Image.new("RGB", (3840, 2160), background)
+        image = backdrop.copy()
         draw = ImageDraw.Draw(image)
 
         def label(x, y, value, size=26, color=white, bold=False, anchor="lm"):
@@ -47,7 +58,7 @@ def render(output, pulled, control, faces, grip, delta, noise, *, dt, pull, iter
                     continue
                 polygon = [tuple(p) for p in 2 * xyz[j, :, :2]]
                 if wire:
-                    draw.polygon(polygon, outline=white, width=3)
+                    draw.polygon(polygon, fill="#253448", outline="#8193aa", width=3)
                 else:
                     is_a = len(points) == 2 * n and triangles[j, 0] < n
                     base = np.array([255, 169, 73] if is_a else [56, 218, 202])
@@ -59,51 +70,41 @@ def render(output, pulled, control, faces, grip, delta, noise, *, dt, pull, iter
                         width=2,
                     )
 
-        label(70, 58, "NeDO    /    TWO DISCONNECTED BLOCKS", 24, mint, True)
-        label(70, 127, "Only A is pulled. Does B follow the same path?", 46, bold=True)
-        label(1850, 60, f"Step {i:02d} / {len(delta) - 1}", 30, white, True, "rm")
-        label(1850, 124, f"{i * dt * 1000:.1f} ms    •    {1 / (fps * dt):g}× slower", 24, grey, anchor="rm")
-        line((70, 184), (1850, 184))
-        line((1080, 215), (1080, 778))
-        label(70, 238, "Full scene   /   true scale", 32, bold=True)
-        label(70, 298, "A   Spring pull", 27, amber, True)
-        label(1000, 298, "B   No force applied", 27, mint, True, "rm")
-
-        def scene(x):
-            return (x - [0.045, 0.05, 0.05]) @ camera * [1710, -1710, 1710] + [548, 502, 0]
-
+        label(70, 58, "Only A is pulled. Watch B.", 48, white, True)
+        label(70, 122, "NeDO    /    No gravity or contact    /    100 mm cubes    /    25 mm grid", 26, grey)
+        label(1850, 58, f"{i * dt:05.2f} s", 44, white, True, "rm")
+        speed = "Real time" if stride == 4 else "24× slower"
+        label(
+            1850,
+            122,
+            f"{speed}    /    {1 / dt:g} Hz    /    {iterations} iterations per step",
+            26,
+            grey,
+            anchor="rm",
+        )
+        line((0, 165), (1920, 165))
+        line((0, 165), (1920 * i / (len(pulled) - 1), 165), mint, 4)
+        mesh(scene(control[i, n:]), b_faces, wire=True)
         view = scene(pulled[i])
         mesh(view, faces)
         if i:
-            target = scene(pulled[0, grip] - [pull, 0, 0])[:2]
+            target = scene(targets[i - 1])[:2]
             line(target, view[grip, :2], amber, 4)
             for x, y in (target, view[grip, :2]):
                 draw.ellipse((2 * x - 14, 2 * y - 14, 2 * x + 14, 2 * y + 14), fill=white)
-        label(70, 720, "100 mm cubes   •   100 mm initial gap   •   No contact or gravity", 24, grey)
-
-        label(1140, 238, f"Block B   /   difference ×{gain}", 32, bold=True)
-        label(1140, 292, "White mesh: no pull", 25)
-        label(1140, 333, "Teal: change when A is pulled, amplified", 25, mint)
-
-        def zoom(x):
-            return (x - [0.25, 0.05, 0.05]) @ camera * [2100, -2100, 2100] + [1485, 551, 0]
-
-        mesh(zoom(overlay[i]), b_faces)
-        mesh(zoom(reference[i]), b_faces, wire=True)
-        label(1485, 760, "Independent motion would give a perfect overlap.", 23, grey, anchor="mm")
-
-        line((70, 804), (1850, 804))
-        label(70, 854, "Largest 3D difference on B at this step  /  actual distances", 29, bold=True)
-        for y, name, value, color in (
-            (924, "Pull vs. no pull", delta[i], mint),
-            (995, "Two no-pull runs", noise[i], grey),
+        for pos, name, color in ((view[:n].mean(0), "A", amber), (scene(active[i]), "B", mint)):
+            x, y = pos[:2]
+            draw.ellipse((2 * x - 62, 2 * y - 62, 2 * x + 62, 2 * y + 62), fill=background, outline=color, width=5)
+            label(x, y, name, 36, white, True, "mm")
+        line((0, 875), (1920, 875))
+        label(70, 937, "B’s center of mass", 36, white, True)
+        label(70, 1006, "3D distance from its starting point", 26, grey)
+        for x, name, path, color in (
+            (794, "Gray  /  no pull on A", passive, grey),
+            (1330, "Teal  /  A pulled", active, mint),
         ):
-            label(70, y, name, 28, color, True)
-            line((420, y), (1520, y), rule, 19)
-            if value > 0:
-                line((420, y), (420 + 1100 * value / peak, y), color, 19)
-            label(1850, y, f"{value:.4f} mm", 36, color, True, "rm")
-        label(1850, 854, f"{1 / dt:g} Hz   /   {iterations} iterations per step", 23, grey, anchor="rm")
+            label(x, 934, name, 29, color, True)
+            label(x, 1010, f"{np.linalg.norm(path[i] - path[0]) * 1000:.2f} mm", 50, color, True)
         return image.resize((1920, 1080), Image.Resampling.LANCZOS).tobytes()
 
     command = [
@@ -134,9 +135,9 @@ def render(output, pulled, control, faces, grip, delta, noise, *, dt, pull, iter
         str(output),
     ]
     with subprocess.Popen(command, stdin=subprocess.PIPE) as proc:
-        for i in range(len(delta)):
+        for i in range(0, len(pulled), stride):
             data = frame(i)
-            for _ in range(7 if i == 0 else 15 if i == len(delta) - 1 else 1):
+            for _ in range(fps if i == 0 else 3 * fps if i == len(pulled) - 1 else 1):
                 proc.stdin.write(data)
     if proc.returncode:
         raise RuntimeError("FFmpeg encoding failed")
