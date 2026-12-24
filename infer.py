@@ -174,7 +174,8 @@ class RolloutRecorder:
 
 
 def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path, *,
-                collision_backend=None, deformable_body: DeformableBodyConfig | bool | None = None):
+                collision_backend=None, scale_scope=None,
+                deformable_body: DeformableBodyConfig | bool | None = None):
     path = config_path.resolve()
     checkpoint_path = checkpoint_path.resolve()
     device = resolve_device()
@@ -182,6 +183,8 @@ def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path, *,
 
     if collision_backend is not None:
         config = replace(config, solver=replace(config.solver, collision_backend=collision_backend))
+    if scale_scope is not None:
+        config = replace(config, solver=replace(config.solver, scale_scope=scale_scope))
 
     weights = inference_weights(load_checkpoint(checkpoint_path))
     network = LearnedOptimizer(**weights["config"]["network"]).to(device).eval()
@@ -333,6 +336,7 @@ def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path, *,
             "case": path.stem,
             "weights": str(checkpoint_path),
             "collision_backend": config.solver.collision_backend,
+            "scale_scope": config.solver.scale_scope,
             "steps": state.frame,
             "total_steps": steps,
             "status": "failed" if failure else "complete",
@@ -358,6 +362,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--collision-backend", choices=("grid", "counting", "fcd", "hybrid"),
                         help="Override solver.collision_backend")
+    parser.add_argument("--scale-scope", choices=("global", "component"),
+                        help="Override solver.scale_scope (global or per-component normalization/scale)")
     parser.add_argument("--deformable-body", action=argparse.BooleanOptionalAction, default=None,
                         help="Enable or disable DeformableBody co-simulation (defaults to scene YAML)")
     parser.add_argument("--body-target-stiffness", type=float, default=100.0)
@@ -378,7 +384,7 @@ def main():
         db_cfg = None
     run_rollout(
         args.config, args.weights, args.output,
-        collision_backend=args.collision_backend, deformable_body=db_cfg,
+        collision_backend=args.collision_backend, scale_scope=args.scale_scope, deformable_body=db_cfg,
     )
 
 

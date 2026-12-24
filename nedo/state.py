@@ -73,9 +73,9 @@ class History:
     log_scale: torch.Tensor
 
     @classmethod
-    def zeros(cls, like: torch.Tensor, initial_scale: float = 1e-4) -> "History":
+    def zeros(cls, like: torch.Tensor, initial_scale: float = 1e-4, components: int = 1) -> "History":
         return cls(torch.zeros_like(like), torch.zeros_like(like),
-                   like.new_full((*like.shape[:-2], 1, 3), math.log(initial_scale)))
+                   like.new_full((*like.shape[:-2], components, 3), math.log(initial_scale)))
 
     def detach(self) -> "History":
         return History(self.last_gradient.detach(), self.last_update.detach(),

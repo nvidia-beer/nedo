@@ -70,12 +70,15 @@ class SolverConfig:
     graph_pair_reserve: tuple[int, int] | None = None
     collision_backend: str = "grid"
     train_query_graph: bool = False
+    scale_scope: str = "global"
 
     def __post_init__(self):
         if self.collision_backend not in ("grid", "counting", "fcd", "hybrid"):
             raise ValueError(f"Unknown collision backend: {self.collision_backend!r}")
         if self.initialization not in ("inertial", "adaptive", "gravity"):
             raise ValueError(f"Unknown initialization mode: {self.initialization!r}")
+        if self.scale_scope not in ("global", "component"):
+            raise ValueError(f"Unknown scale scope: {self.scale_scope!r}")
         if self.grid_row_reserve is not None:
             object.__setattr__(self, "grid_row_reserve", tuple(self.grid_row_reserve))
         if self.graph_pair_reserve is not None:
