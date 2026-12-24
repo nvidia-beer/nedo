@@ -69,6 +69,7 @@ class SolverConfig:
     grid_row_reserve: tuple[int, int] | None = None
     graph_pair_reserve: tuple[int, int] | None = None
     collision_backend: str = "grid"
+    train_query_graph: bool = False
     scale_scope: str = "global"
 
     def __post_init__(self):

@@ -121,7 +121,7 @@ class _QuerySlot:
 class GridQuery:
     """Captured or eager broad and narrow phase for VT and undirected EE pairs."""
 
-    def __init__(self, detector, positions, radius, epsilon, capacities, *, capture=True):
+    def __init__(self, detector, positions, radius, epsilon, capacities, *, capture=True, training=False):
         model = detector.model
         config = detector.config
         device = positions.device
@@ -129,6 +129,7 @@ class GridQuery:
         self.radius = radius
         self.epsilon = epsilon
         self.capacities = capacities
+        self.training = training
 
         vt_cap, ee_cap = capacities
         faces = model.faces.int().contiguous()
@@ -188,7 +189,7 @@ class GridQuery:
                     cloth_counts=cloth_counts,
                     cached_aux=cached_aux,
                     is_volumetric_surface=is_volumetric_surface,
-                    temporal_stride=2 if capture else 1,
+                    temporal_stride=2 if (capture and not training) else 1,
                 )
                 if cached_aux is None:
                     detector._fcd_aux = self.counting.get_cached_aux()
@@ -211,8 +212,18 @@ class GridQuery:
                 self.calculate()
             torch.cuda.current_stream(device).wait_stream(stream)
             self.graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self.graph, stream=stream):
-                self.calculate()
+            if training:
+                # Drain warmup, but avoid flushing the allocator for every detector in a batch.
+                torch.cuda.synchronize(device)
+                with torch.cuda.stream(stream):
+                    self.graph.capture_begin()
+                    try:
+                        self.calculate()
+                    finally:
+                        self.graph.capture_end()
+            else:
+                with torch.cuda.graph(self.graph, stream=stream):
+                    self.calculate()
 
     def _query_slot(self, slot: _QuerySlot):
         prim = slot.primitives
@@ -295,15 +306,18 @@ class Detector:
         self.captured_query = None
         self.query_key = None
 
-    def get_query(self, positions, radius, epsilon, capture) -> GridQuery:
+    def get_query(self, positions, radius, epsilon, capture, *, training=False) -> GridQuery:
         config = self.config
         limits = (config.vt_buffer_size, config.ee_buffer_size)
-        key = (config.collision_backend, radius, epsilon, limits, positions.device, positions.shape, capture)
+        training = training and capture
+        key = (config.collision_backend, radius, epsilon, limits, positions.device, positions.shape, capture, training)
         if key != self.query_key:
             vt_reserve, ee_reserve = config.grid_row_reserve or (0, 0)
             vt_cap = config.vt_buffer_size or max(_DEFAULT_ROW_CAPACITY["vt"], vt_reserve)
             ee_cap = config.ee_buffer_size or max(_DEFAULT_ROW_CAPACITY["ee"], ee_reserve)
-            self.captured_query = GridQuery(self, positions, radius, epsilon, (vt_cap, ee_cap), capture=capture)
+            self.captured_query = GridQuery(
+                self, positions, radius, epsilon, (vt_cap, ee_cap), capture=capture, training=training,
+            )
             self.query_key = key
         return self.captured_query
 
@@ -313,7 +327,7 @@ class Detector:
         if capacities != query.capacities:
             query = GridQuery(
                 self, query.positions, query.radius, query.epsilon, capacities,
-                capture=query.graph is not None,
+                capture=query.graph is not None, training=query.training,
             )
             self.captured_query = query
             summary = query.run(query.positions).tolist()
