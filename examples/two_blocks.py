@@ -4,7 +4,10 @@ From the repository root, using the release checkpoint and CUDA environment:
     python -m examples.two_blocks --cycles 24 --video outputs/NeDO_disconnected_blocks.mp4
     python -m examples.two_blocks --cycles 24 --iterations 5 --trials 8
     python -m examples.two_blocks --cycles 24 --iterations 15 --trials 8
+    python -m examples.two_blocks --cycles 24 --scale-scope global
 
+Defaults to `--scale-scope component` (per-component normalization and step scale);
+pass `--scale-scope global` to reproduce the cross-body coupling under global scaling.
 Only the optional video requires Pillow, DejaVu Sans and FFmpeg with libx264.
 The gray mesh is block B from a separate run with the spring target at rest.
 Without --cycles this runs the original 40-step, constant spring target test.
@@ -35,11 +38,12 @@ DT = 1 / 120
 STEPS = 40
 ITERATIONS = 5
 PULL = 0.15  # metres, away from B
+SCALE_SCOPE = "component"
 CHECKPOINT = Path(__file__).resolve().parents[1] / "checkpoints" / "2026-12-05.pt"
 
 
 @torch.no_grad()
-def simulate(cycles=0, iterations=ITERATIONS, trials=1):
+def simulate(cycles=0, iterations=ITERATIONS, trials=1, scale_scope=SCALE_SCOPE):
     device = resolve_device()
     weights = inference_weights(load_checkpoint(CHECKPOINT))
     network = LearnedOptimizer(**weights["config"]["network"]).to(device).eval()
@@ -60,7 +64,7 @@ def simulate(cycles=0, iterations=ITERATIONS, trials=1):
     material = TetMaterial(density=1000.0, young_modulus=100000.0, poisson_ratio=0.3, lame_shift=False)
     model = TetModelBuilder(rest, tets).build(material, physics)
     assert ((model.graph_edges[:, 0] < n) == (model.graph_edges[:, 1] < n)).all()
-    config = SolverConfig(iterations=iterations, dat=False, cuda_graph=False)
+    config = SolverConfig(iterations=iterations, dat=False, cuda_graph=False, scale_scope=scale_scope)
     solver = Solver(model, network, tets.new_empty((0, 3)), config=config)
 
     # Same spring in every run. Only the target on A's outer face changes.
@@ -108,7 +112,7 @@ def simulate(cycles=0, iterations=ITERATIONS, trials=1):
     def centre(points):
         return np.einsum("v,tvc->tc", mass, points[:, n:])
 
-    print(f"Checkpoint: {CHECKPOINT.name}, {iterations} iterations/step, dt={DT:g} s")
+    print(f"Checkpoint: {CHECKPOINT.name}, {iterations} iterations/step, dt={DT:g} s, scale_scope={scale_scope}")
     results = []
     for trial in range(trials):
         control, gap0, vol0 = rollout(still)
@@ -156,15 +160,21 @@ def main():
     parser.add_argument("--cycles", type=int, default=0, help="Repeat the pull at 2 Hz")
     parser.add_argument("--trials", type=int, default=1, help="Render the first trial and report all trials")
     parser.add_argument("--iterations", type=int, default=ITERATIONS)
+    parser.add_argument(
+        "--scale-scope",
+        choices=("global", "component"),
+        default=SCALE_SCOPE,
+        help="Normalization/scale scope (default: component; use global to reproduce coupling)",
+    )
     args = parser.parse_args()
     if args.cycles < 0 or min(args.trials, args.iterations) < 1:
         parser.error("Use nonnegative cycles and positive trials and iterations")
-    result = simulate(args.cycles, args.iterations, args.trials)
+    result = simulate(args.cycles, args.iterations, args.trials, scale_scope=args.scale_scope)
     if args.video:
         from examples.render_two_blocks import render
 
         args.video.parent.mkdir(parents=True, exist_ok=True)
-        render(args.video, *result, dt=DT, iterations=args.iterations)
+        render(args.video, *result, dt=DT, iterations=args.iterations, scale_scope=args.scale_scope)
 
 
 if __name__ == "__main__":

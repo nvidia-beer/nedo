@@ -7,7 +7,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 
-def render(output, pulled, control, faces, grip, targets, active, passive, *, dt, iterations):
+def render(output, pulled, control, faces, grip, targets, active, passive, *, dt, iterations, scale_scope="component"):
     """One fixed orthographic camera for the entire run, with no motion gain."""
     stride = 4 if len(pulled) > 60 else 1
     fps = round(1 / (dt * stride)) if stride == 4 else 5
@@ -71,7 +71,7 @@ def render(output, pulled, control, faces, grip, targets, active, passive, *, dt
                     )
 
         label(70, 58, "Only A is pulled. Watch B.", 48, white, True)
-        label(70, 122, "NeDO    /    No gravity or contact    /    100 mm cubes    /    25 mm grid", 26, grey)
+        label(70, 122, f"NeDO ({scale_scope})    /    No gravity or contact    /    100 mm cubes    /    25 mm grid", 26, grey)
         label(1850, 58, f"{i * dt:05.2f} s", 44, white, True, "rm")
         speed = "Real time" if stride == 4 else "24× slower"
         label(
