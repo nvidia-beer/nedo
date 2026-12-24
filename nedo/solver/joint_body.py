@@ -756,8 +756,7 @@ class JointBody:
         solver = self.solver
         if state.previous_velocity is None:
             state.previous_velocity = state.velocity.clone()
-        if state.history is None:
-            state.history = solver.network.initial_history(state.positions[None])
+        state.history = solver.ensure_history(state.positions, state.history)
         if state.candidate is None:
             state.candidate = state.positions.clone()
         if state.inertial is None:
@@ -868,8 +867,7 @@ class JointBody:
         state.candidate, self.positions = self.joint.project(state.positions, frame_body, init_target, frame_body)
         state.collision_snapshot = self.joint.cloth_snapshot
         state.iteration = 0
-        if state.history is None:
-            state.history = solver.network.initial_history(state.positions[None])
+        state.history = solver.ensure_history(state.positions, state.history)
 
         network = solver.inference_network()
         body_dirty = True

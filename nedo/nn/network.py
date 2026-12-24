@@ -1,6 +1,9 @@
 from dataclasses import dataclass
 import math
 
+import numpy as np
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
 import torch
 from torch import nn
 
@@ -22,6 +25,27 @@ def free_rms(value: torch.Tensor, pinned: torch.Tensor) -> torch.Tensor:
     return (peak * mean_square.clamp_min(tiny).sqrt()).clamp_min(tiny)
 
 
+def component_free_rms(
+    value: torch.Tensor, pinned: torch.Tensor, component_ids: torch.Tensor, num_components: int,
+) -> torch.Tensor:
+    batch = value.shape[0]
+    tiny = torch.finfo(value.dtype).tiny
+    abs_max = value.abs().amax(dim=-1)
+    idx = component_ids[None].expand(batch, -1)
+    peak = value.new_zeros((batch, num_components))
+    peak.scatter_reduce_(1, idx, abs_max, reduce="amax", include_self=True)
+    peak_v = peak.gather(1, idx).unsqueeze(-1)
+    scaled = value / torch.where(peak_v > 0, peak_v, torch.ones_like(peak_v))
+    sq_sum = value.new_zeros((batch, num_components))
+    sq_sum.scatter_add_(1, idx, scaled.square().sum(dim=-1))
+    free_count = value.new_zeros((num_components,))
+    free_count.scatter_add_(0, component_ids, (~pinned).to(value.dtype))
+    count = (free_count * value.shape[-1]).clamp_min(1)[None, :]
+    mean_square = sq_sum / count
+    rms = (peak * mean_square.clamp_min(tiny).sqrt()).clamp_min(tiny)
+    return rms.gather(1, idx).unsqueeze(-1)
+
+
 def feature_channels(raw_gradient, history, mask, gradient_rms, update_scale):
     return torch.cat((
         soft_clip(raw_gradient / gradient_rms),
@@ -32,12 +56,17 @@ def feature_channels(raw_gradient, history, mask, gradient_rms, update_scale):
 
 def node_features(
     *, gradient: torch.Tensor, history: History, pinned: torch.Tensor,
+    component_ids: torch.Tensor | None = None, num_components: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     mask = pinned[None, :, None]
     raw_gradient = gradient.detach().masked_fill(mask, 0)
-    gradient_rms = free_rms(raw_gradient, pinned)
     tiny = torch.finfo(history.last_update.dtype).tiny
-    update_scale = history.log_scale.exp().clamp_min(tiny)
+    if component_ids is not None and num_components > 1:
+        gradient_rms = component_free_rms(raw_gradient, pinned, component_ids, num_components)
+        update_scale = history.log_scale.exp().clamp_min(tiny)[:, component_ids, :]
+    else:
+        gradient_rms = free_rms(raw_gradient, pinned)
+        update_scale = history.log_scale.exp().clamp_min(tiny)
     return feature_channels(raw_gradient, history, mask, gradient_rms, update_scale), raw_gradient
 
 
@@ -55,18 +84,51 @@ def packed_node_features(*, gradient, history, pinned, lengths, node_ids):
     return feature_channels(raw_gradient, history, mask, gradient_rms, update_scale), raw_gradient
 
 
+def _graph_components(sources: torch.Tensor, destinations: torch.Tensor, vertices: int):
+    if vertices <= 1:
+        return None, None
+    src = sources.detach().cpu().numpy()
+    dst = destinations.detach().cpu().numpy()
+    adj = csr_matrix((np.ones(len(src), dtype=np.int8), (src, dst)), shape=(vertices, vertices))
+    n_comp, labels = connected_components(adj, directed=False)
+    if n_comp <= 1:
+        return None, None
+    counts = np.bincount(labels, minlength=n_comp)
+    device = sources.device
+    return (
+        torch.as_tensor(labels, dtype=torch.long, device=device),
+        torch.as_tensor(counts, dtype=torch.long, device=device),
+    )
+
+
 @dataclass(frozen=True)
 class MeshGraph:
     neighbors: torch.Tensor
     row_ptr: torch.Tensor
+    component_ids: torch.Tensor | None = None
+    component_lengths: torch.Tensor | None = None
+
+    @property
+    def num_components(self) -> int:
+        return 1 if self.component_lengths is None else int(self.component_lengths.shape[0])
 
     @classmethod
-    def build(cls, edges: torch.Tensor, vertices: int) -> "MeshGraph":
+    def build(cls, edges: torch.Tensor, vertices: int, *, split_components: bool = False) -> "MeshGraph":
         sources, destinations = edges
         neighbors = sources[destinations.argsort(stable=True)]
         counts = torch.bincount(destinations, minlength=vertices)
         row_ptr = torch.cat((counts.new_zeros(1), counts.cumsum(0)))
-        return cls(neighbors, row_ptr)
+        comp_ids, comp_lengths = _graph_components(sources, destinations, vertices) if split_components else (None, None)
+        return cls(neighbors, row_ptr, comp_ids, comp_lengths)
+
+    def with_components(self) -> "MeshGraph":
+        if self.component_ids is not None:
+            return self
+        vertices = int(self.row_ptr.shape[0]) - 1
+        counts = self.row_ptr[1:] - self.row_ptr[:-1]
+        destinations = torch.repeat_interleave(torch.arange(vertices, device=self.row_ptr.device), counts)
+        comp_ids, comp_lengths = _graph_components(self.neighbors, destinations, vertices)
+        return MeshGraph(self.neighbors, self.row_ptr, comp_ids, comp_lengths)
 
     def neighbor_mean(self, values):
         mean = torch.nn.functional.embedding_bag(
@@ -141,13 +203,26 @@ class LearnedOptimizer(nn.Module):
         pinned: torch.Tensor, graph: MeshGraph,
     ) -> tuple[torch.Tensor, History]:
         batch, vertices, _ = gradient.shape
-        features, raw_gradient = node_features(gradient=gradient, history=history, pinned=pinned)
+        comp_ids = graph.component_ids
+        n_comp = graph.num_components
+        features, raw_gradient = node_features(
+            gradient=gradient, history=history, pinned=pinned,
+            component_ids=comp_ids, num_components=n_comp,
+        )
         hidden, direction = self.encode(features.flatten(0, 1), graph)
         hidden = hidden.reshape(batch, vertices, *hidden.shape[1:])
         direction = NormalizeBackward.apply(direction.reshape(batch, vertices, 3))
-        controller = self.scale_controller(hidden.mean(dim=1, keepdim=True))
-        log_scale = (history.log_scale + NormalizeBackward.apply(controller).to(history.log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
-        update = log_scale.exp() * direction
+        if comp_ids is not None and n_comp > 1:
+            pooled = hidden.new_zeros((batch, n_comp, hidden.shape[-1]))
+            pooled.index_add_(1, comp_ids, hidden)
+            pooled = pooled / graph.component_lengths.clamp_min(1).to(hidden.dtype)[None, :, None]
+            controller = self.scale_controller(pooled)
+            log_scale = (history.log_scale + NormalizeBackward.apply(controller).to(history.log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
+            update = log_scale.exp()[:, comp_ids, :] * direction
+        else:
+            controller = self.scale_controller(hidden.mean(dim=1, keepdim=True))
+            log_scale = (history.log_scale + NormalizeBackward.apply(controller).to(history.log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
+            update = log_scale.exp() * direction
         return update, History(raw_gradient, update, log_scale)
 
     def forward_packed(self, features, graph, previous_log_scale, lengths, node_ids):
@@ -167,8 +242,8 @@ class LearnedOptimizer(nn.Module):
         normalized = self.output_norm(hidden)
         return normalized, torch.tanh(self.direction_head(normalized))
 
-    def initial_history(self, positions):
-        return History.zeros(positions, self.initial_scale)
+    def initial_history(self, positions, components: int = 1):
+        return History.zeros(positions, self.initial_scale, components=components)
 
     def scale_controller(self, features):
         return 2.0 * torch.tanh(self.scale_head(features) / 2.0) - 1.0

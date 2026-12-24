@@ -89,13 +89,14 @@ class Solver:
             *(torch.empty(0, dtype=torch.int32, device=model.rest.device) for _ in range(4))
         )
 
+        split_components = self.config.scale_scope == "component"
         if graph is not None:
-            self.graph = graph
+            self.graph = graph.with_components() if (split_components and graph.component_ids is None) else graph
         else:
             loops = torch.arange(len(model.rest), device=model.rest.device).expand(2, -1)
             graph_edges = model.edges if model.graph_edges is None else model.graph_edges
             edges = torch.cat((graph_edges.T, graph_edges.T.flip(0), loops), dim=1)
-            self.graph = MeshGraph.build(edges, len(model.rest))
+            self.graph = MeshGraph.build(edges, len(model.rest), split_components=split_components)
 
         if not network.training:
             self.inference_network()
@@ -137,10 +138,24 @@ class Solver:
             state.collision_snapshot = self.detect(projected)
         return projected
 
+    def ensure_history(self, positions: torch.Tensor, history: History | None, components: int | None = None) -> History:
+        n_comp = self.graph.num_components if components is None else components
+        if history is None:
+            return self.network.initial_history(positions[None], components=n_comp)
+        if history.log_scale.shape[1] == n_comp:
+            return history
+        if history.log_scale.shape[1] == 1 and n_comp > 1:
+            return History(
+                history.last_gradient,
+                history.last_update,
+                history.log_scale.expand(-1, n_comp, -1).contiguous(),
+            )
+        raise ValueError(f"history.log_scale has {history.log_scale.shape[1]} components, expected {n_comp}")
+
     def inference_network(self):
         if not FusedOptimizer.supports(self.network):
             return self.network
-        version = (id(self.network), tuple(p._version for p in self.network.parameters()))
+        version = (id(self.network), tuple(p._version for p in self.network.parameters()), self.graph.num_components)
         if self._fused_cache is None or self._fused_cache[0] != version:
             self._fused_cache = (version, FusedOptimizer(self.network, self.graph, len(self.model.rest)))
             self.iteration_graph = None
@@ -211,8 +226,7 @@ class Solver:
             else:
                 state.candidate = self._truncate(state, state.inertial).detach()
         state.iteration = 0
-        if state.history is None:
-            state.history = self.network.initial_history(state.positions[None])
+        state.history = self.ensure_history(state.positions, state.history)
 
     def network_inputs(self, state: State, candidate, *, body_stiffness=None, cloth_stiffness=None):
         gradient = self.energy.gradient(

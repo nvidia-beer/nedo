@@ -25,3 +25,4 @@ solver:
   edge_eps: 0.00001
   reuse_contacts: true
   initialization: adaptive
+  scale_scope: global

@@ -147,14 +147,17 @@ def _accept_joint(x_curr: wp.array[wp.vec3], x_new: wp.array[wp.vec3],
     if i < nv:
         c_lu[i] = d
         c_lg[i] = c_g[i]
+        if i < c_log_scale.shape[0]:
+            cs = c_ls[i]
+            c_log_scale[i] = wp.vec3(wp.min(cs[0], max_ls), wp.min(cs[1], max_ls), wp.min(cs[2], max_ls))
     else:
         j = i - nv
         b_lu[j] = d
         b_lg[j] = b_g[j]
+        if j < b_log_scale.shape[0]:
+            bs = b_ls[j]
+            b_log_scale[j] = wp.vec3(wp.min(bs[0], max_ls), wp.min(bs[1], max_ls), wp.min(bs[2], max_ls))
     if i == 0:
-        cs, bs = c_ls[0], b_ls[0]
-        c_log_scale[0] = wp.vec3(wp.min(cs[0], max_ls), wp.min(cs[1], max_ls), wp.min(cs[2], max_ls))
-        b_log_scale[0] = wp.vec3(wp.min(bs[0], max_ls), wp.min(bs[1], max_ls), wp.min(bs[2], max_ls))
         status[_ITER] += 1
         status[_REFRESH] = host_refresh[0]
         condition[0] = wp.int32(status[_ITER] < status[_LIMIT] and status[_REFRESH] == 0)
@@ -688,7 +691,11 @@ class DeformableBody:
                 self._att_offsets_wp = from_torch(self._att_offsets, dtype=wp.vec3)
 
         loops = torch.arange(self.n_surf, device=self.device).expand(2, -1)
-        self.body_graph = MeshGraph.build(torch.cat((surf_edges.T, surf_edges.T.flip(0), loops), dim=1), self.n_surf)
+        self.body_graph = MeshGraph.build(
+            torch.cat((surf_edges.T, surf_edges.T.flip(0), loops), dim=1),
+            self.n_surf,
+            split_components=solver.config.scale_scope == "component",
+        )
         self.body_pinned = torch.zeros(self.n_surf, dtype=torch.bool, device=self.device)
         self.body_net = (
             FusedOptimizer(solver.network, self.body_graph, self.n_surf)
@@ -852,10 +859,8 @@ class DeformableBody:
                 break
         state.collision_snapshot = self.joint.cloth_snapshot
         state.iteration = 0
-        if state.history is None:
-            state.history = solver.network.initial_history(state.positions[None])
-        if self.body_history is None:
-            self.body_history = solver.network.initial_history(self.body_surf[None])
+        state.history = solver.ensure_history(state.positions, state.history, solver.graph.num_components)
+        self.body_history = solver.ensure_history(self.body_surf, self.body_history, self.body_graph.num_components)
         return target_surf
 
     def _step_graph(self, state, control, *, compute_energy: bool):
