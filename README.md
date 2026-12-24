@@ -185,17 +185,6 @@ nedo/
 └── render_blender.py   # Rollout export to Blender
 ```
 
-## Citation
-
-```bibtex
-@misc{zhou2026nedo,
-  author = {Zhou, Jingyu and Zhou, Chenyang and Cao, Junjie and Macklin, Miles and Chen, Anka He},
-  title = {{Neural Deformable Optimizer}},
-  year = {2026},
-  url = {https://zhoujingyu.com/nedo.pdf},
-}
-```
-
 ## Acknowledgements
 
 The Divide and Truncate (DAT) implementation in `nedo/collision/` is adapted from [Newton](https://github.com/newton-physics/newton).
@@ -217,3 +206,15 @@ Thanks to the authors of the projects above.
 ## License
 
 NeDO is licensed under [Apache License 2.0](LICENSE).
+
+## Citation
+
+```bibtex
+@article{zhou2026nedo,
+  title={Neural Deformable Optimizer},
+  author={Zhou, Jingyu and Zhou, Chenyang and Cao, Junjie and Macklin, Miles and Chen, Anka He},
+  journal={arXiv preprint arXiv:2612.31513},
+  year={2026},
+  url={https://arxiv.org/abs/2612.31513},
+}
+```
