@@ -137,7 +137,7 @@ class GridQuery:
         n_edges = len(edges)
 
         use_counting = (
-            config.collision_backend == "counting"
+            config.collision_backend in ("counting", "fcd", "hybrid")
             and config.vt_buffer_size is None
             and config.ee_buffer_size is None
             and device.type == "cuda"
@@ -170,14 +170,37 @@ class GridQuery:
         self.slots = (self.vt, self.ee)
         self.counting = None
         if use_counting:
-            cached_filters = getattr(detector, "_counting_filters", None)
-            self.counting = CountingEngine(
-                positions, faces, edges, model.vertex_triangle_filter, model.edge_edge_filter,
-                radius, epsilon, (vt_cap, ee_cap), getattr(model, "cloth_counts", None),
-                cached_filters=cached_filters,
+            cloth_counts = getattr(model, "cloth_counts", None)
+            is_volumetric_surface = hasattr(detector, "surface_ids")
+            use_fcd = config.collision_backend == "fcd" or (
+                config.collision_backend == "hybrid"
+                and cloth_counts is None
+                and not is_volumetric_surface
             )
-            if cached_filters is None:
-                detector._counting_filters = (self.counting.vt_flt, self.counting.ee_flt)
+            if use_fcd:
+                from .fcd_engine import FcdEngine
+                cached_aux = getattr(detector, "_fcd_aux", None)
+                self.counting = FcdEngine(
+                    model.rest, positions, faces, edges,
+                    model.vertex_triangle_filter, model.edge_edge_filter,
+                    radius, epsilon, (vt_cap, ee_cap),
+                    filter_rings=config.filter_rings,
+                    cloth_counts=cloth_counts,
+                    cached_aux=cached_aux,
+                    is_volumetric_surface=is_volumetric_surface,
+                    temporal_stride=2 if capture else 1,
+                )
+                if cached_aux is None:
+                    detector._fcd_aux = self.counting.get_cached_aux()
+            else:
+                cached_filters = getattr(detector, "_counting_filters", None)
+                self.counting = CountingEngine(
+                    positions, faces, edges, model.vertex_triangle_filter, model.edge_edge_filter,
+                    radius, epsilon, (vt_cap, ee_cap), cloth_counts,
+                    cached_filters=cached_filters,
+                )
+                if cached_filters is None:
+                    detector._counting_filters = (self.counting.vt_flt, self.counting.ee_flt)
         self.summary = None
         self.graph = None
 

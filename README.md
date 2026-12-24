@@ -200,6 +200,8 @@ nedo/
 
 The Divide and Truncate (DAT) implementation in `nedo/collision/` is adapted from [Newton](https://github.com/newton-physics/newton).
 
+The optional fast collision backends (`--collision-backend hybrid` / `fcd`) integrate [fast-collision-detection](https://github.com/LuckyIYI/fast-collision-detection).
+
 The pretrained checkpoint was trained on data from [HOOD](https://github.com/dolorousrtur/hood), [ContourCraft](https://github.com/dolorousrtur/ContourCraft), and [VTO-Dataset](https://github.com/isantesteban/vto-dataset).
 
 The inference examples incorporate assets from [Gaia](https://github.com/AnkaChan/Gaia), [D-LAYERS](https://github.com/ftbabi/D-LAYERS_ICCV2023), [Codim-IPC](https://github.com/ipc-sim/Codim-IPC), [Newton](https://github.com/newton-physics/newton), [HOOD](https://github.com/dolorousrtur/hood), and [ContourCraft](https://github.com/dolorousrtur/ContourCraft):

@@ -5,3 +5,4 @@ __pycache__/
 outputs/
 .cache/
 .DS_Store
+nedo/collision/lib/*.so

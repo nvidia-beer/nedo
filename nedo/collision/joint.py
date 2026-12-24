@@ -96,7 +96,7 @@ class BodyDAT:
             if len(body_edges):
                 be_large = _primitive_extents(body, body_edges) > large_thresh
         self.has_large = bf_large is not None and bool(bf_large.any() or be_large.any())
-        if (self.has_large and self.solver_config.collision_backend == "counting"
+        if (self.has_large and self.solver_config.collision_backend in ("counting", "fcd", "hybrid")
                 and not self.config.self_contact):
             large_f = int(bf_large.sum()) if bf_large is not None else 0
             large_e = int(be_large.sum()) if be_large is not None else 0
@@ -137,7 +137,7 @@ class BodyDAT:
 
         vt = _remap_keys(cloth.vertex_triangle_filter, self.nf, len(self.model.faces))
         ee = _remap_keys(cloth.edge_edge_filter, self.ne, len(self.model.edges))
-        if self.config.self_contact or self.solver_config.collision_backend != "counting":
+        if self.config.self_contact or self.solver_config.collision_backend not in ("counting", "fcd", "hybrid"):
             body_vt, body_ee = contact_filter_keys(body_faces, body_edges, len(body), filter_rings)
             # Both CSR key sequences are sorted, and body rows follow cloth rows.
             vt = torch.cat((vt, _remap_keys(body_vt, len(body_faces), len(self.model.faces),
@@ -152,7 +152,7 @@ class BodyDAT:
     @property
     def can_gpu_partition(self) -> bool:
         return (not self.has_large and not self.config.self_contact
-                and self.solver_config.collision_backend == "counting"
+                and self.solver_config.collision_backend in ("counting", "fcd", "hybrid")
                 and self.model.rest.is_cuda)
 
     @torch.no_grad()
@@ -211,7 +211,7 @@ class BodyDAT:
         pairs = self.detector.detect(reference, self.dat.query_radius, capture=positions.is_cuda)
         # The counting search prunes body-only pairs before its narrow phase.
         # Only pay for a second compaction when this mesh needs further filtering.
-        if not self.config.self_contact and self.solver_config.collision_backend != "counting":
+        if not self.config.self_contact and self.solver_config.collision_backend not in ("counting", "fcd", "hybrid"):
             keep_vt = self.surface_vertices[pairs.vertex_ids] & ((pairs.vertex_ids < self.nv) | (pairs.face_ids < self.nf))
             keep_ee = (pairs.edge_a < self.ne) | (pairs.edge_b < self.ne)
             pairs = pairs.select(keep_vt, keep_ee)

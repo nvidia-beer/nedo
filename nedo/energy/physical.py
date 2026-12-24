@@ -7,8 +7,8 @@ from ..warp_utils import KernelLauncher, from_torch, warp_stream
 from .kernels import (
     EnergyTrajectory,
     build_primitive_boxes,
-    cloth_ee_gradient,
     cloth_vt_gradient,
+    cross_contact_filter,
     elasticity_gradient,
     physical_energy,
     physical_values,
@@ -27,6 +27,8 @@ TERM_NAMES = (
     "cloth_contact",
     "cloth_friction",
 )
+
+_CSURV_CAP = 1_048_576
 
 
 def scalar_terms(terms):
@@ -88,36 +90,33 @@ class Energy:
         self.launcher = KernelLauncher()
         sm_count = wp.get_device(str(model.rest.device)).sm_count
         self.bins = max(len(model.rest), len(model.faces), len(model.bending_indices))
-        self.contact_launch_size = sm_count * 12 * 256
-        if sm_count == 0:  # the CPU reports 0 SMs, which made the contact gradient launch empty
-            self.contact_launch_size = 1 << 30
+        self._filter_max_blocks = sm_count * 12 if sm_count > 0 else 4096
+        self._narrow_max_blocks = sm_count * 6 if sm_count > 0 else 2048
         self.has_cloth_elasticity = model.tets is None
 
         dev = model.rest.device
+        self._grad_buf = torch.empty_like(model.rest)
         self._empty_grad_table = model.rest.new_empty((0, 0, 3))
         self._empty_grad_1d = from_torch(model.rest.new_empty((0, 3)), dtype=wp.vec3)
         self._empty_planes = from_torch(self._empty_grad_table, dtype=wp.vec3)
         self._empty_indices = from_torch(model.faces.new_empty(0, dtype=torch.int32))
         self._empty_counts = from_torch(model.faces.new_empty(0, dtype=torch.int32))
-        self._empty_hx = from_torch(torch.empty(0, dtype=torch.int32, device=dev))
-        self._empty_hyz = from_torch(torch.empty((0, 2), dtype=torch.int32, device=dev), dtype=wp.vec2i)
+        self._empty_boxes = from_torch(torch.empty((0, 4), dtype=torch.int32, device=dev), dtype=wp.vec4i)
         self._drift_stats = torch.tensor(
             [0, 0, 0x7F800000, 0x7F800000, 0x7F800000, -0x7F800001, -0x7F800001, -0x7F800001, 0, 0, 0, 0],
             dtype=torch.int32, device=dev,
         )
         self._drift_stats_wp = from_torch(self._drift_stats)
-        self._vert_hx = torch.empty(len(model.rest), dtype=torch.int32, device=dev)
-        self._vert_hyz = torch.empty((len(model.rest), 2), dtype=torch.int32, device=dev)
-        self._face_hx = torch.empty(len(model.faces), dtype=torch.int32, device=dev)
-        self._face_hyz = torch.empty((len(model.faces), 2), dtype=torch.int32, device=dev)
-        self._edge_hx = torch.empty(len(model.edges), dtype=torch.int32, device=dev)
-        self._edge_hyz = torch.empty((len(model.edges), 2), dtype=torch.int32, device=dev)
-        self._vert_hx_wp = from_torch(self._vert_hx)
-        self._vert_hyz_wp = from_torch(self._vert_hyz, dtype=wp.vec2i)
-        self._face_hx_wp = from_torch(self._face_hx)
-        self._face_hyz_wp = from_torch(self._face_hyz, dtype=wp.vec2i)
-        self._edge_hx_wp = from_torch(self._edge_hx)
-        self._edge_hyz_wp = from_torch(self._edge_hyz, dtype=wp.vec2i)
+        self._vert_boxes = torch.empty((len(model.rest), 4), dtype=torch.int32, device=dev)
+        self._face_boxes = torch.empty((len(model.faces), 4), dtype=torch.int32, device=dev)
+        self._edge_boxes = torch.empty((len(model.edges), 4), dtype=torch.int32, device=dev)
+        self._vert_boxes_wp = from_torch(self._vert_boxes, dtype=wp.vec4i)
+        self._face_boxes_wp = from_torch(self._face_boxes, dtype=wp.vec4i)
+        self._edge_boxes_wp = from_torch(self._edge_boxes, dtype=wp.vec4i)
+        self._csurv_vt = torch.empty(_CSURV_CAP, dtype=torch.int32, device=dev)
+        self._csurv_ee = torch.empty(_CSURV_CAP, dtype=torch.int32, device=dev)
+        self._csurv_vt_wp = from_torch(self._csurv_vt)
+        self._csurv_ee_wp = from_torch(self._csurv_ee)
 
         # Keep backing int32 tensors alive for static Warp array views.
         self._static_tensors = (
@@ -211,7 +210,11 @@ class Energy:
         else:
             cloth_friction = material.cloth_friction
 
-        gradient = torch.empty_like(candidate)
+        gradient = (
+            self._grad_buf
+            if (candidate.shape == self._grad_buf.shape and candidate.device == self._grad_buf.device)
+            else torch.empty_like(candidate)
+        )
         mass, faces, dm, area, hinges, bending_weight, edges = self.static
         x = (candidate, wp.vec3)
         inertia = (inertial, wp.vec3)
@@ -238,7 +241,7 @@ class Energy:
                     grad_arg, self._drift_stats_wp,
                 ],
             )
-            elastic_count = max(len(model.faces), len(model.bending_indices)) if self.has_cloth_elasticity else 0
+            elastic_count = (len(model.faces) + len(model.bending_indices)) if self.has_cloth_elasticity else 0
             if elastic_count:
                 self.launcher.launch(
                     elasticity_gradient,
@@ -246,63 +249,70 @@ class Energy:
                     inputs=[x, faces, dm, area, hinges, bending_weight, material.tri_ke, bulk, slope, grad_arg],
                 )
             if cloth_pairs is not None and cloth_k != 0.0:
-                counts = self._empty_counts if pair_counts is None else pair_counts
                 vt_cap = len(cloth_pairs.vertex_ids)
                 ee_cap = len(cloth_pairs.edge_a)
-                use_buckets = (
-                    cloth_pairs.bucket_ends is not None
-                    and cloth_pairs.bucket_radius > 0.0
-                    and reference is not None
-                    and len(reference) == len(candidate)
-                )
-                ref_arg = (reference, wp.vec3) if use_buckets else self._empty_grad_1d
-                b_ends = cloth_pairs.bucket_ends if use_buckets else self._empty_counts
-                b_rad = float(cloth_pairs.bucket_radius) if use_buckets else 0.0
                 if vt_cap or ee_cap:
-                    vhx_wp = self._vert_hx_wp if vt_cap else self._empty_hx
-                    vhyz_wp = self._vert_hyz_wp if vt_cap else self._empty_hyz
-                    fhx_wp = self._face_hx_wp if vt_cap else self._empty_hx
-                    fhyz_wp = self._face_hyz_wp if vt_cap else self._empty_hyz
-                    ehx_wp = self._edge_hx_wp if ee_cap else self._empty_hx
-                    ehyz_wp = self._edge_hyz_wp if ee_cap else self._empty_hyz
-                    prim_raw = max(
-                        len(candidate) if (use_buckets or vt_cap) else 0,
-                        len(model.faces) if vt_cap else 0,
-                        len(model.edges) if ee_cap else 0,
+                    counts = self._empty_counts if pair_counts is None else pair_counts
+                    use_buckets = (
+                        cloth_pairs.bucket_ends is not None
+                        and cloth_pairs.bucket_radius > 0.0
+                        and reference is not None
+                        and len(reference) == len(candidate)
                     )
-                    prim_dim = ((prim_raw + 255) // 256) * 256
+                    ref_arg = (reference, wp.vec3) if use_buckets else self._empty_grad_1d
+                    b_ends = cloth_pairs.bucket_ends if use_buckets else self._empty_counts
+                    b_rad = float(cloth_pairs.bucket_radius) if use_buckets else 0.0
+
+                    vb_wp = self._vert_boxes_wp if vt_cap else self._empty_boxes
+                    fb_wp = self._face_boxes_wp if vt_cap else self._empty_boxes
+                    eb_wp = self._edge_boxes_wp if ee_cap else self._empty_boxes
+                    v_threads = (((len(candidate) + 255) // 256) * 256) if (use_buckets or vt_cap) else 0
+                    nf = len(model.faces) if vt_cap else 0
+                    ne = len(model.edges) if ee_cap else 0
                     self.launcher.launch(
                         build_primitive_boxes,
-                        prim_dim,
+                        v_threads + nf + ne,
                         inputs=[
                             x, ref_arg, faces, edges,
-                            vhx_wp, vhyz_wp, fhx_wp, fhyz_wp, ehx_wp, ehyz_wp,
+                            vb_wp, fb_wp, eb_wp,
+                            v_threads, nf, ne,
                             config.cloth_contact_radius, self._drift_stats_wp,
                         ],
                     )
-                if vt_cap:
-                    stride = min(vt_cap, self.contact_launch_size)
+
+                    v_ids = cloth_pairs.vertex_ids if vt_cap else self._empty_indices
+                    f_ids = cloth_pairs.face_ids if vt_cap else self._empty_indices
+                    ea_ids = cloth_pairs.edge_a if ee_cap else self._empty_indices
+                    eb_ids = cloth_pairs.edge_b if ee_cap else self._empty_indices
+                    vt_flt_blocks = min((vt_cap + 255) // 256, self._filter_max_blocks) if vt_cap else 0
+                    ee_flt_blocks = min((ee_cap + 255) // 256, self._filter_max_blocks) if ee_cap else 0
                     self.launcher.launch(
-                        cloth_vt_gradient,
-                        stride,
+                        cross_contact_filter,
+                        (vt_flt_blocks + ee_flt_blocks) * 256,
                         inputs=[
-                            x, previous, faces, vhx_wp, vhyz_wp, fhx_wp, fhyz_wp,
-                            cloth_pairs.vertex_ids, cloth_pairs.face_ids,
-                            config.cloth_contact_radius, cloth_k, cloth_friction, epsilon,
-                            counts, self._drift_stats_wp, b_ends, b_rad, stride, grad_arg,
+                            vb_wp, fb_wp, eb_wp,
+                            v_ids, f_ids, ea_ids, eb_ids,
+                            counts, self._drift_stats_wp, b_ends, b_rad, config.cloth_contact_radius,
+                            vt_flt_blocks, ee_flt_blocks,
+                            self._csurv_vt_wp, self._csurv_ee_wp,
                         ],
                     )
-                if ee_cap:
-                    stride = min(ee_cap, self.contact_launch_size)
+
+                    vt_grad_threads = (min((vt_cap + 255) // 256, self._narrow_max_blocks) * 256) if vt_cap else 0
+                    ee_grad_threads = (min((ee_cap + 255) // 256, self._narrow_max_blocks) * 256) if ee_cap else 0
                     self.launcher.launch(
-                        cloth_ee_gradient,
-                        stride,
+                        cloth_vt_gradient,
+                        vt_grad_threads + ee_grad_threads,
                         inputs=[
-                            x, previous, edges, ehx_wp, ehyz_wp,
-                            cloth_pairs.edge_a, cloth_pairs.edge_b,
+                            x, previous, faces, edges,
+                            vb_wp, fb_wp, eb_wp,
+                            v_ids, f_ids, ea_ids, eb_ids,
                             config.cloth_contact_radius, cloth_k, cloth_friction, epsilon,
-                            self.solver_config.edge_eps, counts, self._drift_stats_wp, b_ends, b_rad,
-                            stride, grad_arg,
+                            self.solver_config.edge_eps,
+                            counts, self._drift_stats_wp, b_ends, b_rad,
+                            self._csurv_vt_wp, self._csurv_ee_wp,
+                            vt_grad_threads, ee_grad_threads,
+                            grad_arg,
                         ],
                     )
         return gradient

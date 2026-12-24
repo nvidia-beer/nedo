@@ -71,7 +71,7 @@ class SolverConfig:
     collision_backend: str = "grid"
 
     def __post_init__(self):
-        if self.collision_backend not in ("grid", "counting"):
+        if self.collision_backend not in ("grid", "counting", "fcd", "hybrid"):
             raise ValueError(f"Unknown collision backend: {self.collision_backend!r}")
         if self.initialization not in ("inertial", "adaptive", "gravity"):
             raise ValueError(f"Unknown initialization mode: {self.initialization!r}")
