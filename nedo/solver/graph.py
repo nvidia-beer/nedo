@@ -234,10 +234,11 @@ class IterationGraph:
         self.prepare_pending_wp = wp.from_torch(self.prepare_pending)
         self.finish_flag_wp = wp.from_torch(self.finish_flag)
 
-        if solver.config.initialization != "inertial" and solver.model.config.gravity != 0.0 and solver.dat is not None:
+        if solver.dat is not None:
             self.pred_remaining = torch.zeros_like(self.condition)
             self.pred_cond = torch.zeros_like(self.condition)
-            self.pred_target = torch.empty_like(state.positions)
+            separate_target = solver.config.initialization != "inertial" and solver.model.config.gravity != 0.0
+            self.pred_target = torch.empty_like(state.positions) if separate_target else self.state.inertial
             self.pred_remaining_wp = wp.from_torch(self.pred_remaining)
             self.pred_cond_wp = wp.from_torch(self.pred_cond)
         else:
@@ -452,25 +453,23 @@ class IterationGraph:
             self.prepare_pending.zero_()
             return
         self.status[_REFRESH:_REFRESH + 1].zero_()
-        target = state.inertial if self.pred_target is None else self.pred_target
-        solver.predict(state, control, inertial_out=state.inertial, target_out=target)
+        solver.predict(state, control, inertial_out=state.inertial, target_out=self.pred_target)
         projection = solver.dat.project(
-            self.snapshot, target, state.positions, pair_counts=self.pair_counts,
+            self.snapshot, self.pred_target, state.positions, pair_counts=self.pair_counts,
             positions_out=state.candidate, refresh_out=self.dat_refresh_buf,
         )
         wp.capture_if(wp.from_torch(projection.needs_refresh), self.refresh)
-        if self.pred_target is not None:
-            wp.launch(
-                _predictor_init,
-                1,
-                inputs=[
-                    wp.from_torch(projection.needs_refresh),
-                    self.pred_remaining_wp,
-                    self.status_wp,
-                    self.pred_cond_wp,
-                ],
-            )
-            wp.capture_while(self.pred_cond_wp, self._predictor_step)
+        wp.launch(
+            _predictor_init,
+            1,
+            inputs=[
+                wp.from_torch(projection.needs_refresh),
+                self.pred_remaining_wp,
+                self.status_wp,
+                self.pred_cond_wp,
+            ],
+        )
+        wp.capture_while(self.pred_cond_wp, self._predictor_step)
         self.condition.copy_(1 - self.status[_REFRESH:_REFRESH + 1])
         self.prepare_pending.zero_()
 
