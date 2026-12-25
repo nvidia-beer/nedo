@@ -7,7 +7,6 @@ material:
   edge_ke: 0.005
   friction: 0.2
 physics:
-  dt: 0.0016666666666666668
   gravity: 0.0
   body_contact_stiffness: 0.0
   cloth_contact_radius: 0.0015
