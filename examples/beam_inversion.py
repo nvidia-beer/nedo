@@ -7,7 +7,7 @@ Run the original beam-stiffness-ratio scene at its configured budget and at
 five iterations per step. Count runs with at least one inverted tetrahedron
 and compare the tip positions across repeats of the same checkpoint.
 This is a diagnostic, not a deterministic pass/fail test.
-The optional side-by-side replay needs Pillow, DejaVu Sans and FFmpeg.
+The optional tetrahedral wireframe replay needs Pillow, DejaVu Sans and FFmpeg.
 """
 
 import argparse
@@ -42,11 +42,8 @@ def measure(path, date, dest, tets, sections):
         ratio = volume_ratios(positions, tets)
         if not np.isfinite(ratio).all():
             raise FloatingPointError(f"Non-finite volume in {dest}")
-        # A negative signed volume ratio means a tet has turned inside out.
-        flipped = np.flatnonzero((ratio < 0).any(axis=1))
-        first = int(data["saved_steps"][flipped[0]]) if len(flipped) else None
         centers = np.stack([positions[:, ids].mean(axis=1, dtype=np.float64) for ids in sections], axis=1)
-        return ratio.min(), first, centers
+        return ratio, centers, positions
 
 
 def tip_spread_mm(centers):
@@ -89,13 +86,21 @@ def main():
         path.write_text(yaml.safe_dump(plan))
         for date in ("2026-12-05", "2026-12-08"):
             tracks = []
+            meshes = []
             minimum = np.inf
             inverted = 0
             for run in range(1, args.repeats + 1):
                 dest = args.output / f"run{run}" / f"{date}-{iterations}"
-                value, first, track = measure(path, date, dest, tets, sections)
+                ratio, track, positions = measure(path, date, dest, tets, sections)
+                # A negative signed volume ratio means a tet has turned inside out.
+                flipped = ratio < 0
+                steps = np.flatnonzero(flipped.any(axis=1))
+                first = int(steps[0]) if len(steps) else None
+                value = ratio.min()
                 print(f"{dest.name} run {run}: min J = {value:.4f}, first inversion: {first}")
                 tracks.append(track)
+                if args.video:
+                    meshes.append((positions, flipped))
                 minimum = min(minimum, value)
                 inverted += first is not None
             count = f"{inverted}/{args.repeats}"
@@ -103,12 +108,12 @@ def main():
             spread = tip_spread_mm(centers)
             rows.append(f"{date}  {iterations:5d}  {count:>13}  {minimum:8.4f}  {spread.max():13.2f} mm")
             if args.video:
-                cases[iterations][date] = centers, spread, inverted
+                cases[iterations][date] = centers, spread, inverted, meshes
     summary = "\n".join(rows)
     (args.output / "summary.txt").write_text(summary + "\n")
     print(summary)
     if args.video:
-        render(args.output / "comparison.mp4", cases, config.physics.dt)
+        render(args.output / "comparison.mp4", cases, config.physics.dt, tets)
 
 
 if __name__ == "__main__":
